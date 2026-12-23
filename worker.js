@@ -7,7 +7,7 @@
  *
  * 代码结构（四段）：
  *   1. Trae 模块      设备身份、抖音扫码授权、签到与积分查询
- *   2. WorkBuddy 模块 扫码授权、令牌轮换、签到
+ *   2. WorkBuddy 模块 扫码授权、令牌轮换、签到（国内版 + 国际版，账号按 realm 区分）
  *   3. Qoder 模块     设备授权（PKCE）、令牌续期、活动领取（国内版）
  *   4. 外壳           绑定适配 + 路由分发 + 控制台页面
  *
@@ -26,7 +26,7 @@
  *   /api/ping             密码校验
  *   /api/run-all          三个平台一起签
  *   /trae/api/*           Trae 的管理接口
- *   /wb/api/*             WorkBuddy 的管理接口
+ *   /wb/api/*             WorkBuddy 的管理接口（国内版/国际版共用，登录时传 realm）
  *   /qoder/api/*          Qoder 的管理接口
  *   /oauth/callback       Trae 扫码回调（授权链接里写死这个路径，必须在根）
  *
@@ -1444,7 +1444,14 @@ return { fetch: __mod.fetch, scheduled: __mod.scheduled, __internal };
 /* ================================================================== */
 
 const WorkBuddy = (() => {
-const API = 'https://copilot.tencent.com';
+/* 两个区域共用同一套接口（登录 state/轮询、令牌刷新、billing 签到），
+   差别只在域名与 X-Domain 头。账号记录里存 realm，老账号没有该字段按国内版算。
+   注意：登录 state 绑定签发它的域名，申请和轮询必须用同一个区域。 */
+const REALMS = {
+  cn: { key: 'cn', name: '国内版', api: 'https://copilot.tencent.com', domain: 'copilot.tencent.com' },
+  intl: { key: 'intl', name: '国际版', api: 'https://www.workbuddy.ai', domain: 'www.workbuddy.ai' },
+};
+const realmOf = (r) => REALMS[String(r || 'cn').toLowerCase()] || REALMS.cn;
 
 /* ------------------------------------------------------------------ */
 /* 编码工具                                                            */
@@ -1570,15 +1577,17 @@ async function putAccount(env, acct) {
 /* 与 WorkBuddy 服务端交互                                              */
 /* ------------------------------------------------------------------ */
 
-async function wbFetch(path, { method = 'POST', headers = {}, body = '{}', timeout = 20000 } = {}) {
+async function wbFetch(realm, path, { method = 'POST', headers = {}, body = '{}', timeout = 20000 } = {}) {
+  const r = realmOf(realm);
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeout);
   try {
-    const res = await fetch(API + path, {
+    const res = await fetch(r.api + path, {
       method,
       headers: {
         'Content-Type': 'application/json',
         'User-Agent': 'workbuddy-signin-worker/1.0',
+        'X-Domain': r.domain,
         ...headers,
       },
       body: method === 'GET' ? undefined : body,
@@ -1601,12 +1610,11 @@ async function wbFetch(path, { method = 'POST', headers = {}, body = '{}', timeo
  * 用 refresh_token 换新的双令牌。
  * 注意：refreshToken 会轮换，先前签发的随即失效，调用方必须立刻保存新的。
  */
-async function refreshTokens(refreshToken) {
-  const { status, json } = await wbFetch('/v2/plugin/auth/token/refresh', {
+async function refreshTokens(refreshToken, realm) {
+  const { status, json } = await wbFetch(realm, '/v2/plugin/auth/token/refresh', {
     headers: {
       'X-Refresh-Token': refreshToken,
       'X-Auth-Refresh-Source': 'plugin',
-      'X-Domain': 'copilot.tencent.com',
     },
   });
 
@@ -1632,14 +1640,13 @@ async function refreshTokens(refreshToken) {
  * 扫码登录第一步：向服务端申请一个登录态。
  * 返回的 authUrl 就是官方登录页（微信扫码页），state 用来轮询结果。
  */
-async function requestLoginState() {
-  const { status, json } = await wbFetch('/v2/plugin/auth/state?platform=workbuddy', {
+async function requestLoginState(realm) {
+  const { status, json } = await wbFetch(realm, '/v2/plugin/auth/state?platform=workbuddy', {
     headers: {
       'X-No-Authorization': 'true',
       'X-No-User-Id': 'true',
       'X-No-Enterprise-Id': 'true',
       'X-No-Department-Info': 'true',
-      'X-Domain': 'copilot.tencent.com',
     },
   });
   if (json?.code !== 0 || !json?.data?.state) {
@@ -1653,8 +1660,9 @@ async function requestLoginState() {
  *   code 11217 → 还在等扫码/确认
  *   code 0     → 已经拿到令牌
  */
-async function pollLoginToken(state) {
+async function pollLoginToken(state, realm) {
   const { status, json } = await wbFetch(
+    realm,
     `/v2/plugin/auth/token?state=${encodeURIComponent(state)}`,
     {
       method: 'GET',
@@ -1663,7 +1671,6 @@ async function pollLoginToken(state) {
         'X-No-User-Id': 'true',
         'X-No-Enterprise-Id': 'true',
         'X-No-Department-Info': 'true',
-        'X-Domain': 'copilot.tencent.com',
       },
     }
   );
@@ -1673,30 +1680,39 @@ async function pollLoginToken(state) {
 }
 
 /** 尽量取一个昵称当备注名，取不到就算了，不影响登录 */
-async function fetchNickname(at) {
-  try {
-    const { json } = await wbFetch('/v2/accounts', {
-      method: 'GET',
-      headers: { ...authHeader(at), 'X-Domain': 'copilot.tencent.com' },
-    });
-    const list = json?.data?.accounts ?? json?.data;
-    const first = Array.isArray(list) ? list[0] : null;
-    return String(first?.nickname ?? first?.nickName ?? '').trim();
-  } catch {
-    return '';
+async function fetchNickname(at, realm) {
+  // 国内版走 /v2/accounts；国际版同构接口的返回形状未实测，多试一个登录账号接口兜底
+  for (const path of ['/v2/accounts', '/v2/plugin/login/account']) {
+    try {
+      const { json } = await wbFetch(realm, path, {
+        method: 'GET',
+        headers: { ...authHeader(at) },
+      });
+      const list = json?.data?.accounts ?? json?.data;
+      const first = Array.isArray(list) ? list[0] : list;
+      const name = String(
+        first?.nickname ?? first?.nickName ?? first?.name ?? first?.account?.nickname ?? ''
+      ).trim();
+      if (name) return name;
+    } catch {
+      /* 取不到昵称不影响登录 */
+    }
   }
+  return '';
 }
 
 /** 把一条令牌落成账号记录（加密存 KV + 更新索引） */
-async function persistAccount(env, { refreshToken, label, accessToken }) {
+async function persistAccount(env, { refreshToken, label, accessToken, realm }) {
   const id = randomId(9);
+  const r = realmOf(realm);
   let name = String(label ?? '').trim().slice(0, 40);
-  if (!name && accessToken) name = await fetchNickname(accessToken);
+  if (!name && accessToken) name = await fetchNickname(accessToken, r.key);
   if (!name) name = `账号-${id.slice(0, 4)}`;
 
   const acct = {
     id,
     label: name,
+    realm: r.key,
     refreshToken,
     createdAt: Date.now(),
     lastState: 'new',
@@ -1714,8 +1730,8 @@ async function persistAccount(env, { refreshToken, label, accessToken }) {
 
 const authHeader = (at) => ({ Authorization: `Bearer ${at}` });
 
-async function checkinStatus(at) {
-  const { json } = await wbFetch('/v2/billing/meter/checkin-activity-status', {
+async function checkinStatus(at, realm) {
+  const { json } = await wbFetch(realm, '/v2/billing/meter/checkin-activity-status', {
     headers: authHeader(at),
   });
   if (json?.code !== 0 || !json?.data) {
@@ -1724,17 +1740,31 @@ async function checkinStatus(at) {
   return { ok: true, data: json.data };
 }
 
-async function doCheckin(at) {
-  const { json } = await wbFetch('/v2/billing/meter/daily-checkin', {
+async function doCheckin(at, realm) {
+  const { json } = await wbFetch(realm, '/v2/billing/meter/daily-checkin', {
     headers: authHeader(at),
   });
   if (json?.code === 0) {
-    return { state: 'checked', credit: json.data?.credit ?? 100, raw: json.data };
+    // 到账数以服务端返回为准：国内版常见 100，国际版 Free 是 25，不能写死默认值
+    const credit = Number(json.data?.credit ?? json.data?.today_credit ?? 0) || 0;
+    return { state: 'checked', credit, raw: json.data };
   }
-  if (json?.code === 10001) {
+  if (json?.code === 10001 || /already|已签到/i.test(String(json?.msg ?? ''))) {
     return { state: 'already', credit: 0 };
   }
   return { state: 'error', code: json?.code, msg: json?.msg };
+}
+
+/** 状态接口的字段在两个区域不完全一致，统一收敛成一份 */
+function parseStatus(data) {
+  const d = data || {};
+  return {
+    active: d.active !== false,
+    checkedToday: d.today_checked_in === true || d.checked_in_today === true,
+    streak: d.streak_days ?? d.streakDays ?? null,
+    total: d.total_credits ?? d.totalCredits ?? d.month_credits ?? null,
+    monthDays: d.month_days ?? d.monthly_days ?? d.checkin_days_this_month ?? d.month_checkin_days ?? null,
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1744,47 +1774,68 @@ async function doCheckin(at) {
 async function signinOne(env, acct, { force = false } = {}) {
   const now = Date.now();
   const today = new Date(now + 8 * 3600 * 1000).toISOString().slice(0, 10); // 按北京时间算日期
+  const realm = realmOf(acct.realm).key; // 老账号没有 realm，按国内版
 
   // 今天已成功过、且没要求强制，直接跳过（省一次请求，也避免无谓刷新）
   if (!force && acct.lastOkDate === today && acct.lastState !== 'error') {
-    return { id: acct.id, label: acct.label, state: 'skipped', msg: '今日已完成' };
+    return { id: acct.id, label: acct.label, realm, state: 'skipped', msg: '今日已完成' };
   }
 
   let tokens;
   try {
-    tokens = await refreshTokens(acct.refreshToken);
+    tokens = await refreshTokens(acct.refreshToken, realm);
   } catch (e) {
     acct.lastState = e.fatal ? 'token_dead' : 'error';
     acct.lastMsg = e.message;
     acct.lastRun = now;
     await putAccount(env, acct);
-    return { id: acct.id, label: acct.label, state: acct.lastState, msg: e.message };
+    return { id: acct.id, label: acct.label, realm, state: acct.lastState, msg: e.message };
   }
 
   // 先落盘新令牌。哪怕后面签到失败，令牌链也不能断。
   acct.refreshToken = tokens.refreshToken;
   acct.tokenRefreshedAt = now;
 
-  let result;
+  // 照官方客户端的顺序：先查状态，今天已签或活动未开就不发领取请求。
+  // 这样国际版的签到日边界以服务端为准，不受本地日期算法影响。
+  let pre = null;
   try {
-    result = await doCheckin(tokens.accessToken);
-  } catch (e) {
-    acct.lastState = 'error';
-    acct.lastMsg = `签到请求异常: ${e.message}`;
-    acct.lastRun = now;
-    await putAccount(env, acct);
-    return { id: acct.id, label: acct.label, state: 'error', msg: acct.lastMsg };
+    const st = await checkinStatus(tokens.accessToken, realm);
+    if (st.ok) pre = parseStatus(st.data);
+  } catch {
+    /* 状态查不到就照常签，领取接口本身是幂等的 */
   }
 
-  let streak = null;
-  let total = null;
+  let result;
+  if (pre && !pre.active) {
+    result = { state: 'wait', credit: 0, msg: '签到活动未开启' };
+  } else if (pre && pre.checkedToday) {
+    // 服务端确认今天已签就不再发领取请求，force 也不例外（force 是重试失败用的）
+    result = { state: 'already', credit: 0 };
+  } else {
+    try {
+      result = await doCheckin(tokens.accessToken, realm);
+    } catch (e) {
+      acct.lastState = 'error';
+      acct.lastMsg = `签到请求异常: ${e.message}`;
+      acct.lastRun = now;
+      await putAccount(env, acct);
+      return { id: acct.id, label: acct.label, realm, state: 'error', msg: acct.lastMsg };
+    }
+  }
+
+  let streak = pre?.streak ?? null;
+  let total = pre?.total ?? null;
+  let monthDays = pre?.monthDays ?? null;
   try {
-    const st = await checkinStatus(tokens.accessToken);
+    const st = await checkinStatus(tokens.accessToken, realm);
     if (st.ok) {
-      streak = st.data.streak_days ?? null;
-      total = st.data.total_credits ?? null;
+      const parsed = parseStatus(st.data);
+      streak = parsed.streak ?? streak;
+      total = parsed.total ?? total;
+      monthDays = parsed.monthDays ?? monthDays;
       // 顺手把最新 accessToken 的服务端视图对上，用于判断是否真的已签
-      if (st.data.checked_in_today === true && result.state === 'error') {
+      if (parsed.checkedToday && result.state === 'error') {
         result = { state: 'already', credit: 0 };
       }
     }
@@ -1795,10 +1846,14 @@ async function signinOne(env, acct, { force = false } = {}) {
   acct.lastRun = now;
   acct.streak = streak;
   acct.total = total;
+  acct.monthDays = monthDays;
 
   if (result.state === 'error') {
     acct.lastState = 'error';
     acct.lastMsg = `签到失败 code=${result.code} ${result.msg ?? ''}`;
+  } else if (result.state === 'wait') {
+    acct.lastState = 'wait';
+    acct.lastMsg = result.msg || '无可领';
   } else {
     acct.lastState = result.state; // 'checked' | 'already'
     acct.lastMsg = result.state === 'checked' ? `+${result.credit} 积分` : '今日已签';
@@ -1813,10 +1868,12 @@ async function signinOne(env, acct, { force = false } = {}) {
   return {
     id: acct.id,
     label: acct.label,
+    realm,
     state: acct.lastState,
     msg: acct.lastMsg,
     streak,
     total,
+    monthDays,
   };
 }
 
@@ -1867,10 +1924,12 @@ async function readBody(request) {
 
 /** 扫码登录：申请二维码（其实是一个官方登录页地址） */
 async function handleLoginStart(request, env) {
-  const { state, authUrl } = await requestLoginState();
-  // 记一下 state 是我们发出去的，避免有人拿别人的 state 来轮询
-  await env.WB_KV.put(`login:${state}`, String(Date.now()), { expirationTtl: 900 });
-  return json({ ok: true, state, authUrl });
+  const body = await readBody(request);
+  const realm = realmOf(body.realm).key;
+  const { state, authUrl } = await requestLoginState(realm);
+  // 记一下 state 是我们发出去的、属于哪个区域（轮询必须回同一个域名）
+  await env.WB_KV.put(`login:${state}`, JSON.stringify({ realm, at: Date.now() }), { expirationTtl: 900 });
+  return json({ ok: true, state, authUrl, realm });
 }
 
 /** 扫码登录：轮询授权结果，拿到令牌就顺手存成账号 */
@@ -1881,16 +1940,27 @@ async function handleLoginPoll(request, env) {
 
   const known = await env.WB_KV.get(`login:${state}`);
   if (!known) return json({ error: '登录会话已过期，请重新获取二维码' }, 400);
+  // 旧版本存的是纯时间戳，按国内版处理
+  let realm = 'cn';
+  try {
+    realm = realmOf(JSON.parse(known).realm).key;
+  } catch {
+    /* 旧格式 */
+  }
 
-  const r = await pollLoginToken(state);
+  const r = await pollLoginToken(state, realm);
   if (r.pending) return json({ status: 'pending' });
 
   const rt = String(r.tokens.refreshToken ?? '').trim();
   if (!rt) return json({ error: '登录成功但服务端没返回 refreshToken' }, 502);
 
-  const acct = await persistAccount(env, { refreshToken: rt, accessToken: r.tokens.accessToken });
+  const acct = await persistAccount(env, {
+    refreshToken: rt,
+    accessToken: r.tokens.accessToken,
+    realm,
+  });
   await env.WB_KV.delete(`login:${state}`);
-  return json({ status: 'ok', id: acct.id, label: acct.label });
+  return json({ status: 'ok', id: acct.id, label: acct.label, realm });
 }
 
 async function handleList(request, env) {
@@ -1902,12 +1972,15 @@ async function handleList(request, env) {
     out.push({
       id: a.id,
       label: a.label,
+      realm: realmOf(a.realm).key,
       lastState: a.lastState,
       lastMsg: a.lastMsg,
       lastRun: a.lastRun ? new Date(a.lastRun + 8 * 3600e3).toISOString().replace('Z', ' +08:00') : null,
       lastOkDate: a.lastOkDate ?? null,
       streak: a.streak ?? null,
       total: a.total ?? null,
+      monthDays: a.monthDays ?? null,
+      lastCredit: a.lastCredit ?? null,
       totalSigned: a.totalSigned ?? 0,
       // 永远不返回令牌，连指纹都不给
     });
@@ -3496,9 +3569,10 @@ function formatReport(result) {
     const suffix = extra.length > 1 || t.skip || t.bad ? ' · ' + extra.join(' · ') : '';
     lines.push(`${name}  ${mark} ${done}/${t.total}${suffix}`);
     for (const r of (d.results || []).slice(0, 6)) {
-      if (r.state === 'checked' && r.msg) lines.push('   · ' + r.label + ' ' + String(r.msg).slice(0, 60));
+      const tag = r.realm === 'intl' ? '（国际版）' : '';
+      if (r.state === 'checked' && r.msg) lines.push('   · ' + r.label + tag + ' ' + String(r.msg).slice(0, 60));
       else if (r.state !== 'checked' && r.state !== 'skipped' && r.msg) {
-        lines.push('   · ' + r.label + ' ' + String(r.msg).slice(0, 60));
+        lines.push('   · ' + r.label + tag + ' ' + String(r.msg).slice(0, 60));
       }
     }
     if ((d.results || []).length > 6) lines.push('   · …还有 ' + (d.results.length - 6) + ' 个');
@@ -3525,7 +3599,7 @@ async function notifyRun(env, result) {
 /* ------------------------------------------------------------------ */
 
 /* 页面版本号：改这个就能确认线上跑的是不是新代码（问「改了怎么没生效」时先看它） */
-const BUILD = '2026-11-02';
+const BUILD = '2026-12-23';
 
 const PAGE = `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -3877,12 +3951,13 @@ const PAGE = `<!DOCTYPE html>
         </div>
         <div class="col">
           <div class="card">
-            <div class="card-head"><h2>扫码登录 · WorkBuddy</h2></div>
+            <div class="card-head"><h2>添加账号 · WorkBuddy</h2></div>
             <div class="row">
-              <button class="pri" id="wbQr">添加账号</button>
+              <button class="pri" id="wbQrCn">添加账号（国内版）</button>
+              <button class="pri" id="wbQrIntl">添加账号（国际版）</button>
             </div>
-            <div class="hint" id="wbQrStatus">点按钮在新窗口打开官方登录页，用微信扫码并确认，账号会自动保存。</div>
-            <div class="hint">二维码由官方登录页渲染，本服务不接触你的微信信息。</div>
+            <div class="hint" id="wbQrStatus">国内版用微信扫码；国际版在官方登录页用邮箱/Google/GitHub 等方式登录。都在新窗口打开，登录确认后账号会自动保存。</div>
+            <div class="hint">登录页由官方渲染，本服务不接触你的微信或第三方账号信息。国际版签到积分当月有效、月底清零。</div>
           </div>
         </div>
       </div>
@@ -3957,12 +4032,14 @@ function msgTrae(a){
 function tagWb(a){
   if(a.signedToday) return '<span class="tag t-ok">已签</span>';
   if(a.lastState==='token_dead') return '<span class="tag t-bad">令牌失效</span>';
+  if(a.lastState==='wait' && a.ranToday) return '<span class="tag t-idle">无可领</span>';
   if(a.lastState==='error' && a.ranToday) return '<span class="tag t-bad">签到失败</span>';
   return '<span class="tag t-idle">今日未签</span>';
 }
 function msgWb(a){
   if(a.signedToday) return a.lastState==='checked' ? (a.lastMsg||'') : '';
   if(a.lastState==='token_dead') return a.lastMsg || '';
+  if(a.lastState==='wait' && a.ranToday) return a.lastMsg || '';
   if(a.lastState==='error' && a.ranToday) return a.lastMsg || '';
   return '';
 }
@@ -4091,12 +4168,15 @@ function renderWb(d){
   state.data.wb = d;
   $('#lastRun-wb').textContent = lastRunOf(d.accounts);
   $('#cntWb').textContent = d.accounts.filter(function(a){ return a.signedToday; }).length + '/' + d.accounts.length;
-  if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，右侧扫码添加</div>'; return; }
+  if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，右侧添加（国内版 / 国际版）</div>'; return; }
   box.innerHTML = '<table><thead><tr><th>备注</th><th>状态</th><th>连签</th><th>本期</th><th>上次运行</th><th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
         var m = msgWb(a);
+        var rgn = a.realm === 'intl'
+          ? '<span class="rgn" title="国际版 workbuddy.ai">国际版</span>'
+          : '<span class="rgn" title="国内版 copilot.tencent.com">国内版</span>';
         return '<tr>'
-          + '<td class="labcell" data-label="备注">' + labCellHtml('wb', a.id, a.label) + '</td>'
+          + '<td class="labcell" data-label="备注">' + labCellHtml('wb', a.id, a.label, rgn) + '</td>'
           + '<td class="st" data-label="状态">' + tagWb(a)
             + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + '</td>'
           + '<td class="num" data-label="连签">' + (a.streak==null ? '—' : a.streak + ' 天') + '</td>'
@@ -4354,9 +4434,11 @@ window.addEventListener('message', function(e){
 var wbState = '', wbTimer = null;
 function stopWbQr(){ if(wbTimer){ clearInterval(wbTimer); wbTimer = null; } }
 
-$('#wbQr').onclick = function(){
+function bindWbAdd(sel, realm, realmName, loginHint){
+  var btn = $(sel);
+  btn.onclick = function(){
   stopWbQr();
-  var btn = $('#wbQr');
+  var old = btn.textContent;
   btn.disabled = true; btn.textContent = '获取中…';
   showErr('wb', '');
 
@@ -4364,7 +4446,7 @@ $('#wbQr').onclick = function(){
      又因为后面要等接口返回，异步里再开窗会被弹窗拦截 */
   var win = window.open('about:blank', 'wb-login', 'width=640,height=880');
 
-  api('/wb/api/login/start', { method:'POST', body:'{}' })
+  api('/wb/api/login/start', { method:'POST', body: JSON.stringify({ realm: realm }) })
     .then(function(d){
       wbState = d.state;
       var opened = false;
@@ -4372,19 +4454,19 @@ $('#wbQr').onclick = function(){
         try { win.location.href = d.authUrl; opened = true; } catch(e) { opened = false; }
       }
       if(opened){
-        $('#wbQrStatus').textContent = '已在新窗口打开登录页，用微信扫码并确认，本页会自动保存账号。';
+        $('#wbQrStatus').textContent = '已在新窗口打开' + realmName + '登录页，' + loginHint + '，本页会自动保存账号。';
       }else{
         $('#wbQrStatus').innerHTML = '新窗口被拦截了：'
           + '<a href="' + esc(d.authUrl) + '" target="_blank" rel="noopener">点这里打开登录页</a>';
       }
-      btn.textContent = '添加账号';
+      btn.textContent = old;
       btn.disabled = false;
 
       var n = 0;
       wbTimer = setInterval(function(){
         if(n++ > 150){
           stopWbQr();
-          $('#wbQrStatus').textContent = '二维码已过期，请点「添加账号」重试';
+          $('#wbQrStatus').textContent = '登录会话已过期，请点「添加账号（' + realmName + '）」重试';
           return;
         }
         api('/wb/api/login/poll?state=' + encodeURIComponent(wbState)).then(function(r){
@@ -4403,10 +4485,13 @@ $('#wbQr').onclick = function(){
     .catch(function(e){
       if(win && !win.closed){ try { win.close(); } catch(err){} }
       showErr('wb', e);
-      btn.textContent = '添加账号';
+      btn.textContent = old;
       btn.disabled = false;
     });
-};
+  };
+}
+bindWbAdd('#wbQrCn', 'cn', '国内版', '用微信扫码并确认');
+bindWbAdd('#wbQrIntl', 'intl', '国际版', '用邮箱/Google/GitHub 等方式登录并确认');
 
 /* ---------------- Qoder 设备授权登录（国内版） ---------------- */
 
