@@ -774,6 +774,8 @@ async function handleList(request, env) {
       credits: typeof a.credits === 'number' ? Math.round(a.credits * 100) / 100 : null,
       totalCredit: a.totalCredit ?? 0,
       totalSigned: a.totalSigned ?? 0,
+      balance: a.balance ?? null,
+      balanceAt: a.balanceAt ?? null,
       cooldownUntil: Number(a.cooldownUntil || 0) > now ? a.cooldownUntil : 0,
       hasKeys: !!(a.privateKeyPem && a.publicKeyPem),
       hasDevice: !!String(a.deviceId || '').trim(),
@@ -1448,7 +1450,7 @@ const WorkBuddy = (() => {
    差别只在域名与 X-Domain 头。账号记录里存 realm，老账号没有该字段按国内版算。
    注意：登录 state 绑定签发它的域名，申请和轮询必须用同一个区域。 */
 const REALMS = {
-  cn: { key: 'cn', name: '国内版', api: 'https://copilot.tencent.com', domain: 'copilot.tencent.com' },
+  cn: { key: 'cn', name: '国内版', api: 'https://copilot.tencent.com', domain: 'copilot.tencent.com', altApi: 'https://www.codebuddy.cn' },
   intl: { key: 'intl', name: '国际版', api: 'https://www.workbuddy.ai', domain: 'www.workbuddy.ai' },
 };
 const realmOf = (r) => REALMS[String(r || 'cn').toLowerCase()] || REALMS.cn;
@@ -1577,12 +1579,12 @@ async function putAccount(env, acct) {
 /* 与 WorkBuddy 服务端交互                                              */
 /* ------------------------------------------------------------------ */
 
-async function wbFetch(realm, path, { method = 'POST', headers = {}, body = '{}', timeout = 20000 } = {}) {
+async function wbFetch(realm, path, { method = 'POST', headers = {}, body = '{}', timeout = 20000, base = '' } = {}) {
   const r = realmOf(realm);
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeout);
   try {
-    const res = await fetch(r.api + path, {
+    const res = await fetch((base || r.api) + path, {
       method,
       headers: {
         'Content-Type': 'application/json',
@@ -1755,7 +1757,8 @@ async function doCheckin(at, realm) {
   return { state: 'error', code: json?.code, msg: json?.msg };
 }
 
-/** 状态接口的字段在两个区域不完全一致，统一收敛成一份 */
+/** 状态接口的字段在两个区域不完全一致，统一收敛成一份。
+    注意 total_credits 是本期累计签到积分，不是账号余额。 */
 function parseStatus(data) {
   const d = data || {};
   return {
@@ -1765,6 +1768,95 @@ function parseStatus(data) {
     total: d.total_credits ?? d.totalCredits ?? d.month_credits ?? null,
     monthDays: d.month_days ?? d.monthly_days ?? d.checkin_days_this_month ?? d.month_checkin_days ?? null,
   };
+}
+
+/**
+ * 查账号当前积分余额（剩余积分）。
+ * 签到状态接口的 total_credits 只是本期累计签到积分，不是余额。
+ * 余额有两个口子，逐个试（域名也逐个试，国内版官方主入口是 www.workbuddy.cn，
+ * 签到用的 copilot.tencent.com 只是备选入口，余额接口在那边可能不通）：
+ * 1) POST /billing/meter/get-user-resource-summary：data.TotalCredits 为剩余合计，
+ *    或 Packages[].CycleRemainCapacity（只算 credits 单位，排除 point 资源点）求和。
+ * 2) POST /v2/billing/meter/get-user-resource：Accounts[] 逐包剩余求和，
+ *    单位只认 credit/credits，月包取 CycleCapacityRemain(Precise)，一次性包取 CapacityRemain。
+ * 返回 { balance, error }，查不到 balance=null，error 记录最后一次失败原因供页面诊断。
+ */
+function parseSummaryBalance(d) {
+  if (!d || typeof d !== 'object') return null;
+  const pkgs = d.Packages ?? d.packages;
+  if (Array.isArray(pkgs) && pkgs.length) {
+    let sum = 0;
+    let found = false;
+    for (const p of pkgs) {
+      const unit = String(p?.CapacityUnit ?? p?.capacityUnit ?? 'credits').trim().toLowerCase();
+      if (unit !== 'credit' && unit !== 'credits') continue;
+      const rem = Number(p?.CycleRemainCapacity ?? p?.cycleRemainCapacity ?? p?.remain);
+      if (Number.isFinite(rem)) { sum += rem; found = true; }
+    }
+    if (found) return Math.round(sum * 100) / 100;
+  }
+  const total = Number(d.TotalCredits ?? d.totalCredits ?? d.total_credits);
+  return Number.isFinite(total) ? Math.round(total * 100) / 100 : null;
+}
+
+function parseResourceBalance(d) {
+  const rows = d?.Response?.Data?.Accounts ?? d?.Accounts ?? d?.accounts;
+  if (!Array.isArray(rows) || !rows.length) return null;
+  let sum = 0;
+  let found = false;
+  for (const p of rows) {
+    const unit = String(p?.CapacityUnit ?? p?.capacityUnit ?? '').trim().toLowerCase();
+    if (unit && unit !== 'credit' && unit !== 'credits') continue; // point 资源点不算积分
+    const end = Date.parse(p?.CycleEndTime ?? p?.PackageEndTime ?? '');
+    const rem = Number(
+      p?.CycleCapacityRemainPrecise ?? p?.CycleCapacityRemain ?? p?.CapacityRemain ?? p?.remain
+    );
+    if (!Number.isFinite(rem) || rem <= 0) continue;
+    if (Number.isFinite(end) && end < Date.now() && Number(p?.CapacityType) !== 4) continue;
+    sum += rem;
+    found = true;
+  }
+  return found ? Math.round(sum * 100) / 100 : null;
+}
+
+async function fetchBalance(at, realm) {
+  const r = realmOf(realm);
+  const hosts = r.key === 'cn'
+    ? ['https://www.workbuddy.cn', 'https://www.codebuddy.cn', r.api]
+    : [r.api, 'https://www.codebuddy.ai'];
+  const headers = {
+    ...authHeader(at),
+    // 计费网关会拦非浏览器 UA，余额请求换浏览器 UA
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Accept-Language': r.key === 'cn' ? 'zh' : 'en',
+  };
+  let lastErr = '';
+  for (const base of hosts) {
+    const tries = [
+      { path: '/billing/meter/get-user-resource-summary', body: '{}', parse: parseSummaryBalance },
+      {
+        path: '/v2/billing/meter/get-user-resource',
+        body: JSON.stringify({ PageNumber: 1, PageSize: 100, ProductCode: 'p_tcaca', Status: [0, 3] }),
+        parse: parseResourceBalance,
+      },
+    ];
+    for (const t of tries) {
+      try {
+        const { status, json } = await wbFetch(realm, t.path, { headers, base, body: t.body });
+        const host = base.replace('https://', '');
+        if (status >= 400 || (json?.code != null && json.code !== 0)) {
+          lastErr = host + ' HTTP ' + status + (json?.code != null ? ' code=' + json.code : '');
+          continue;
+        }
+        const balance = t.parse(json?.data ?? json);
+        if (balance != null) return { balance, error: '' };
+        lastErr = host + ' 返回里没有可识别的余额字段';
+      } catch (e) {
+        lastErr = base.replace('https://', '') + ' ' + e.message;
+      }
+    }
+  }
+  return { balance: null, error: lastErr };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1843,10 +1935,19 @@ async function signinOne(env, acct, { force = false } = {}) {
     /* 状态查询失败不影响主流程 */
   }
 
+  // 签到后顺手查当前积分余额，查不到保留旧值并记下失败原因
+  const balRes = await fetchBalance(tokens.accessToken, realm).catch((e) => ({ balance: null, error: e.message }));
+  const balance = balRes.balance;
+  acct.balanceError = balance != null ? '' : balRes.error || '';
+
   acct.lastRun = now;
   acct.streak = streak;
   acct.total = total;
   acct.monthDays = monthDays;
+  if (balance != null) {
+    acct.balance = balance;
+    acct.balanceAt = now;
+  }
 
   if (result.state === 'error') {
     acct.lastState = 'error';
@@ -1856,7 +1957,9 @@ async function signinOne(env, acct, { force = false } = {}) {
     acct.lastMsg = result.msg || '无可领';
   } else {
     acct.lastState = result.state; // 'checked' | 'already'
-    acct.lastMsg = result.state === 'checked' ? `+${result.credit} 积分` : '今日已签';
+    acct.lastMsg =
+      (result.state === 'checked' ? `+${result.credit} 积分` : '今日已签') +
+      (balance != null ? ` · 当前 ${balance} 积分` : '');
     acct.lastOkDate = today;
     if (result.state === 'checked') {
       acct.lastCredit = result.credit;
@@ -1874,6 +1977,7 @@ async function signinOne(env, acct, { force = false } = {}) {
     streak,
     total,
     monthDays,
+    balance: acct.balance ?? null,
   };
 }
 
@@ -1980,6 +2084,9 @@ async function handleList(request, env) {
       streak: a.streak ?? null,
       total: a.total ?? null,
       monthDays: a.monthDays ?? null,
+      balance: a.balance ?? null,
+      balanceAt: a.balanceAt ?? null,
+      balanceError: a.balanceError || '',
       lastCredit: a.lastCredit ?? null,
       totalSigned: a.totalSigned ?? 0,
       // 永远不返回令牌，连指纹都不给
@@ -2135,6 +2242,7 @@ const EP = {
   poll: '/api/v1/deviceToken/poll',
   refresh: '/api/v1/deviceToken/refresh',
   campaigns: '/sash/api/v1/me/campaigns',
+  usage: '/sash/api/v2/me/usage',
 };
 
 const CLIENT_TYPE = '10';
@@ -2519,6 +2627,51 @@ async function fetchCampaigns(at, acct, env, { risk = true, force = true, versio
   return qoderFetch(region, url, { headers: authHeaders(at, region, extra) });
 }
 
+/**
+ * 查账号当前积分余额。totalCredit 只是本项目累计领取数，不是余额；
+ * 余额走 GET /sash/api/v2/me/usage，基础包 userQuota、加量包 addOnQuota、
+ * 企业包 orgResourcePackage 三者的 remaining 求和。查不到返回 null。
+ */
+async function fetchBalance(at, acct, env) {
+  try {
+    const region = regionOf(acct.region);
+    const r = await qoderFetch(region, EP.usage, {
+      headers: authHeaders(at, region, await riskHeaders(acct, env)),
+    });
+    if (r.status >= 400) return null;
+    const roots = [r.json, r.json?.data, r.json?.qoderUsage, r.json?.data?.qoderUsage];
+    for (const root of roots) {
+      if (!root || typeof root !== 'object') continue;
+      let sum = 0;
+      let found = false;
+      for (const k of ['userQuota', 'addOnQuota', 'orgResourcePackage']) {
+        const rem = Number(root[k]?.remaining);
+        if (Number.isFinite(rem)) {
+          sum += rem;
+          found = true;
+        }
+      }
+      if (found) return Math.round(sum * 100) / 100;
+    }
+  } catch {
+    /* 余额查不到不影响签到 */
+  }
+  return null;
+}
+
+/** 签到后刷新当前积分并拼进状态文案 */
+async function refreshBalance(env, acct, at) {
+  const balance = await fetchBalance(at, acct, env).catch(() => null);
+  if (balance != null) {
+    acct.balance = balance;
+    acct.balanceAt = Date.now();
+    if (!/当前 .* credits/.test(acct.lastMsg || '')) {
+      acct.lastMsg = (acct.lastMsg || '') + ' · 当前 ' + balance + ' credits';
+    }
+  }
+  return balance;
+}
+
 async function claimCampaign(at, campaignId, acct, env) {
   const region = regionOf(acct.region);
   const headers = Object.assign(
@@ -2676,8 +2829,9 @@ async function signinOne(env, acct, { force = false } = {}) {
       acct.lastState = 'wait';
       acct.lastMsg = '没有可领取的活动 · ' + digest;
     }
+    await refreshBalance(env, acct, at);
     await putAccount(env, acct);
-    return { id: acct.id, label: acct.label, state: acct.lastState, msg: acct.lastMsg };
+    return { id: acct.id, label: acct.label, state: acct.lastState, msg: acct.lastMsg, balance: acct.balance ?? null };
   }
 
   const campaignId = String(target.campaignId || target.campaignKey || target.key || target.id || '').trim();
@@ -2738,8 +2892,9 @@ async function signinOne(env, acct, { force = false } = {}) {
     acct.lastMsg = '领取失败（HTTP ' + claim.status + '）' + why;
   }
 
+  await refreshBalance(env, acct, at);
   await putAccount(env, acct);
-  return { id: acct.id, label: acct.label, state: acct.lastState, msg: acct.lastMsg };
+  return { id: acct.id, label: acct.label, state: acct.lastState, msg: acct.lastMsg, balance: acct.balance ?? null };
 }
 
 /* ------------------------------------------------------------------ */
@@ -2767,6 +2922,8 @@ async function handleList(request, env) {
       lastCredit: a.lastCredit ?? null,
       totalCredit: a.totalCredit ?? 0,
       totalSigned: a.totalSigned ?? 0,
+      balance: a.balance ?? null,
+      balanceAt: a.balanceAt ?? null,
       cooldownUntil: Number(a.cooldownUntil || 0) > now ? a.cooldownUntil : 0,
       today,
       signedToday: a.lastOkDate === today,
@@ -3599,7 +3756,7 @@ async function notifyRun(env, result) {
 /* ------------------------------------------------------------------ */
 
 /* 页面版本号：改这个就能确认线上跑的是不是新代码（问「改了怎么没生效」时先看它） */
-const BUILD = '2026-12-23';
+const BUILD = '2026-12-24';
 
 const PAGE = `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -4169,7 +4326,7 @@ function renderWb(d){
   $('#lastRun-wb').textContent = lastRunOf(d.accounts);
   $('#cntWb').textContent = d.accounts.filter(function(a){ return a.signedToday; }).length + '/' + d.accounts.length;
   if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，右侧添加（国内版 / 国际版）</div>'; return; }
-  box.innerHTML = '<table><thead><tr><th>备注</th><th>状态</th><th>连签</th><th>本期</th><th>上次运行</th><th></th></tr></thead><tbody>'
+  box.innerHTML = '<table><thead><tr><th>备注</th><th>状态</th><th>连签</th><th>本期累计</th><th>当前积分</th><th>上次运行</th><th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
         var m = msgWb(a);
         var rgn = a.realm === 'intl'
@@ -4180,7 +4337,9 @@ function renderWb(d){
           + '<td class="st" data-label="状态">' + tagWb(a)
             + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + '</td>'
           + '<td class="num" data-label="连签">' + (a.streak==null ? '—' : a.streak + ' 天') + '</td>'
-          + '<td class="num" data-label="本期">' + fmt(a.total) + '</td>'
+          + '<td class="num" data-label="本期累计">' + fmt(a.total) + '</td>'
+          + '<td class="num" data-label="当前积分">' + fmt(a.balance)
+            + (a.balance==null && a.balanceError ? '<div class="hint" style="margin:2px 0 0">查不到：' + esc(a.balanceError) + '</div>' : '') + '</td>'
           + '<td class="time" data-label="上次运行">' + (a.lastRun ? esc(a.lastRun.replace('T',' ').slice(5,16)) : '—') + '</td>'
           + '<td data-label="操作"><button data-del="wb|' + esc(a.id) + '">删除</button></td>'
           + '</tr>';
@@ -4197,7 +4356,7 @@ function renderQoder(d){
   if(!d.accounts.length){ box.innerHTML = '<div class="empty">还没有账号，点右侧「添加账号（国内版）」</div>'; return; }
   var warn = '';
   box.innerHTML = warn
-    + '<table><thead><tr><th>备注</th><th>状态</th><th>本次</th><th>累计</th><th>上次运行</th><th></th></tr></thead><tbody>'
+    + '<table><thead><tr><th>备注</th><th>状态</th><th>本次</th><th>累计领取</th><th>当前积分</th><th>上次运行</th><th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
         var m = msgQoder(a);
         var gain = (a.lastState==='checked' && a.lastCredit!=null) ? '+' + a.lastCredit : '—';
@@ -4207,7 +4366,8 @@ function renderQoder(d){
           + '<td class="st" data-label="状态">' + tagQoder(a, now)
             + (m ? '<div class="hint" style="margin:2px 0 0">' + esc(m) + '</div>' : '') + '</td>'
           + '<td class="num" data-label="本次">' + gain + '</td>'
-          + '<td class="num" data-label="累计">' + fmt(a.totalCredit) + '</td>'
+          + '<td class="num" data-label="累计领取">' + fmt(a.totalCredit) + '</td>'
+          + '<td class="num" data-label="当前积分">' + fmt(a.balance) + '</td>'
           + '<td class="time" data-label="上次运行">' + (a.lastRun ? esc(a.lastRun.replace('T',' ').slice(5,16)) : '—') + '</td>'
           + '<td data-label="操作" class="ops">'
             + '<button data-del="qoder|' + esc(a.id) + '">删除</button></td>'
