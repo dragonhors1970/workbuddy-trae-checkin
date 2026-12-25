@@ -3808,9 +3808,16 @@ async function creditedToday(env, acct) {
   try {
     const c = await fetchCredits(env, acct);
     const today = bjDay();
-    const count = c.entries.filter((e) =>
-      e.creditType === 2 && e.granted > 0 && e.grantedAtMs > 0 && bjDay(e.grantedAtMs) === today).length;
-    return { count, balance: c.balance };
+    const signin = c.entries.filter((e) => e.creditType === 2 && e.granted > 0);
+    const todayEntries = signin.filter((e) => e.grantedAtMs > 0 && bjDay(e.grantedAtMs) === today);
+    return {
+      count: todayEntries.length,
+      balance: c.balance,
+      // 本次/累计直接以账本为准：官方端先领的、绑定前领的也算得出来，
+      // 不依赖本项目自己记的计数（那只在自己 claim 成功时才加）
+      todayPoints: todayEntries.reduce((sum, e) => sum + e.granted, 0),
+      totalPoints: signin.reduce((sum, e) => sum + e.granted, 0),
+    };
   } catch {
     return null;
   }
@@ -3863,6 +3870,8 @@ async function signinOne(env, acct, { force = false } = {}) {
   if (before && before.count > 0) {
     acct.lastState = 'already';
     acct.lastOkDate = today;
+    acct.lastCredit = before.todayPoints || acct.lastCredit || null;
+    acct.totalCredit = Math.max(Number(acct.totalCredit || 0), before.totalPoints || 0);
     acct.balance = before.balance;
     acct.balanceAt = Date.now();
     acct.lastMsg = '今日已领取（账本已确认入账）· 当前 ' + before.balance + ' 积分';
@@ -3873,7 +3882,10 @@ async function signinOne(env, acct, { force = false } = {}) {
   if (panel.today && (panel.today.status === 1 || panel.today.status === 4)) {
     acct.lastState = 'wait';
     acct.lastMsg = panel.today.status === 1 ? '今日签到尚未开放' : '今日签到不可用（活动未开启或不在开放范围）';
-    if (before) { acct.balance = before.balance; acct.balanceAt = Date.now(); }
+    if (before) {
+      acct.balance = before.balance; acct.balanceAt = Date.now();
+      acct.totalCredit = Math.max(Number(acct.totalCredit || 0), before.totalPoints || 0);
+    }
     await putAccount(env, acct);
     return done('wait', acct.lastMsg, { balance: acct.balance ?? null });
   }
@@ -3951,11 +3963,17 @@ async function signinOne(env, acct, { force = false } = {}) {
   if (claimResult === 1) {
     acct.lastState = 'checked';
     acct.lastCredit = points;
-    acct.totalCredit = Number(acct.totalCredit || 0) + points;
+    acct.totalCredit = after && after.totalPoints
+      ? Math.max(Number(acct.totalCredit || 0) + points, after.totalPoints)
+      : Number(acct.totalCredit || 0) + points;
     acct.totalSigned = Number(acct.totalSigned || 0) + 1;
     acct.lastMsg = '领取成功 +' + points + ' 积分（账本已确认）· 当前 ' + acct.balance + ' 积分';
   } else {
     acct.lastState = 'already';
+    acct.lastCredit = (after && after.todayPoints) || points || acct.lastCredit || null;
+    if (after && after.totalPoints) {
+      acct.totalCredit = Math.max(Number(acct.totalCredit || 0), after.totalPoints);
+    }
     acct.lastMsg = '今日已领取（账本已确认入账）· 当前 ' + acct.balance + ' 积分';
   }
   acct.lastOkDate = today;
@@ -4717,7 +4735,7 @@ async function notifyRun(env, result) {
 /* ------------------------------------------------------------------ */
 
 /* 页面版本号：改这个就能确认线上跑的是不是新代码（问「改了怎么没生效」时先看它） */
-const BUILD = '2026-12-25.1';
+const BUILD = '2026-12-25.2';
 
 const PAGE = `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -5400,7 +5418,7 @@ function renderMm(d){
   box.innerHTML = '<table><thead><tr><th>备注</th><th>状态</th><th>连签</th><th>本次</th><th>累计领取</th><th>当前积分</th><th>上次运行</th><th></th></tr></thead><tbody>'
     + d.accounts.map(function(a){
         var m = msgMm(a);
-        var gain = (a.lastState==='checked' && a.lastCredit!=null) ? '+' + a.lastCredit : '—';
+        var gain = (a.signedToday && a.lastCredit!=null) ? '+' + a.lastCredit : '—';
         var rgn = a.realm === 'intl'
           ? '<span class="rgn" title="国际版 minimax.io">国际版</span>'
           : '<span class="rgn" title="国内版 minimax.cn">国内版</span>';
